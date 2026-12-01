@@ -184,6 +184,7 @@ class Plot:
         self.figure, self.result, self.sliders = None, None, {}
         self._displayed = False
         self._show = show
+        self._expression_plot = expression is not None
         axis_theme = dict(
             automargin=True, linecolor='#506784', ticks='',
             title=dict(standoff=15), zerolinewidth=2,
@@ -263,18 +264,17 @@ class Plot:
             if self.parameters:
                 from IPython.display import display
                 display(self.result)
-                self._displayed = True
-                self._redraw()
+                if self.output is not None:
+                    self._displayed = True
+                    self._redraw()
             else:
                 self.figure.show()
         return self.result
 
     def _build_widgets(self):
         import ipywidgets as widgets
+        from IPython import get_ipython
 
-        self.output = widgets.Output(layout=widgets.Layout(
-            margin='0', padding='0', border='0', width='100%',
-        ))
         updates = {name: [] for name in self.parameters}
         for trace, layer in zip(self.figure.data, self.layers):
             for symbol in layer.parameters:
@@ -303,6 +303,13 @@ class Plot:
             control.observe(partial(update, name), names='value')
             self.sliders[name] = control
 
+        if self._expression_plot and type(get_ipython()).__module__.startswith('google.colab.'):
+            self.output = None
+            return self._build_colab_output()
+
+        self.output = widgets.Output(layout=widgets.Layout(
+            margin='0', padding='0', border='0', width='100%',
+        ))
         stylesheet = widgets.HTML(value=_DARK_PANEL_CSS,
                                   layout=widgets.Layout(display='none'))
         panel = widgets.VBox(
@@ -312,6 +319,86 @@ class Plot:
         )
         panel.add_class('mathstudio-dark')
         return panel
+
+    def _build_colab_output(self):
+        """Display the chart and controls directly in Colab's cell output."""
+        from html import escape
+        from json import loads
+        from uuid import uuid4
+
+        from google.colab import output
+        from IPython.display import HTML, JSON
+        from plotly.offline import get_plotlyjs_version
+
+        panel_id = f'mathstudio-{uuid4().hex}'
+
+        def update(values):
+            for name, value in values.items():
+                self.sliders[name].value = value
+            return JSON(loads(self.figure.to_json()))
+
+        output.register_callback(panel_id, update)
+        controls = ''.join(
+            f'<label style="display:flex;gap:.75em;align-items:center;padding:.25em">'
+            f'{escape(name)}<input name="{escape(name)}" type="range" style="flex:1" '
+            f'min="{control.min}" max="{control.max}" step="{control.step}" '
+            f'value="{control.value}"><output>{control.value:g}</output></label>'
+            for name, control in self.sliders.items()
+        )
+        figure_json = self.figure.to_json().replace('<', r'\u003c')
+        plotly_url = f'https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js'
+        return HTML(f"""
+<div id="{panel_id}" style="background:#000;color:#eee;overflow:auto">
+  {controls}
+  <div role="status">Loading plot…</div>
+  <div class="mathstudio-chart"></div>
+</div>
+<script>
+(async () => {{
+    const panel = document.getElementById("{panel_id}");
+    const chart = panel.querySelector(".mathstudio-chart");
+    const status = panel.querySelector("[role=status]");
+    const controls = [...panel.querySelectorAll("input")];
+    try {{
+        const plotly = await new Promise((resolve, reject) => {{
+            const script = document.createElement("script");
+            script.src = "{plotly_url}";
+            script.onload = () => resolve(window.Plotly);
+            script.onerror = () => reject(new Error("Could not load Plotly."));
+            document.head.appendChild(script);
+        }});
+        const initial = {figure_json};
+        await plotly.newPlot(chart, initial.data, initial.layout);
+        status.textContent = "";
+        let pending = null;
+        let updating = false;
+        for (const control of controls) {{
+            control.addEventListener("input", async () => {{
+                control.nextElementSibling.value = control.value;
+                pending = Object.fromEntries(controls.map(slider => [slider.name, slider.valueAsNumber]));
+                if (updating) return;
+                updating = true;
+                try {{
+                    while (pending) {{
+                        const values = pending;
+                        pending = null;
+                        const reply = await google.colab.kernel.invokeFunction("{panel_id}", [values], {{}});
+                        const figure = reply.data["application/json"];
+                        await plotly.react(chart, figure.data, figure.layout);
+                        status.textContent = "";
+                    }}
+                }} catch (error) {{
+                    status.textContent = "Could not update the plot. Rerun the cell to reconnect.";
+                }} finally {{
+                    updating = false;
+                }}
+            }});
+        }}
+    }} catch (error) {{
+        status.textContent = "Could not display the plot. " + error.message;
+    }}
+}})();
+</script>""")
 
     def _redraw(self):
         from IPython.display import clear_output
