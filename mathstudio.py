@@ -122,8 +122,8 @@ def _interval(value, label, symbolic=False):
         if symbolic:
             return bounds
         raise ValueError(f'{label} bounds must be numeric')
-    numeric = tuple(float(v) for v in bounds)
-    if not all(map(math.isfinite, numeric)) or numeric[0] >= numeric[1]:
+    low, high = map(float, bounds)
+    if not (math.isfinite(low) and math.isfinite(high) and low < high):
         raise ValueError(f'{label} must be finite and increasing')
     return bounds
 
@@ -259,19 +259,21 @@ class Plot:
         if self.result is None:
             self.figure = self.at()
             self.result = self._build_widgets() if self.parameters else self.figure
-        if show:
-            if self.parameters:
-                from IPython.display import display
+        if not show:
+            return self.result
+        if not self.parameters:
+            self.figure.show()
+            return self.result
 
-                if self._in_colab:
-                    from google.colab import output
+        from IPython.display import display
 
-                    output.enable_custom_widget_manager()
-                display(self.result)
-                self._displayed = True
-                self._redraw()
-            else:
-                self.figure.show()
+        if self._in_colab:
+            from google.colab import output
+
+            output.enable_custom_widget_manager()
+        display(self.result)
+        self._displayed = True
+        self._redraw()
         return self.result
 
     def _build_widgets(self):
@@ -400,9 +402,9 @@ def ImplicitPlot(expression, *, x=None, y=None, variables=None, samples=220,
     Use ** for powers and Eq(a, b) for an equation; Python's == tests equality.
     x and y specify numeric intervals, defaulting to the enclosing Plot ranges.
     """
-    if expression is True or expression is False or expression in (sp.true, sp.false):
-        raise ValueError('Use Eq(left, right) or left - right, rather than ==')
     expression = sp.sympify(expression)
+    if expression is sp.true or expression is sp.false:
+        raise ValueError('Use Eq(left, right) or left - right, rather than ==')
     if isinstance(expression, sp.Equality):
         expression = expression.lhs - expression.rhs
     vx, vy = _DEFAULT_AXES if variables is None else variables

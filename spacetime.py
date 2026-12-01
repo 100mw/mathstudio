@@ -10,9 +10,12 @@ from mathstudio import ListPlot, ParametricPlot, Plot, Slider, sqrt, u
 __all__ = ['SpacetimeDiagram']
 
 
-def _segments(segments, **style):
-    # NaN gaps let disconnected lines share one SVG trace.
-    points = [point for start, end in segments for point in (start, end, (nan, nan))]
+def _reflected_segments(segments, **style):
+    # Reflect each segment across x = ct. NaN gaps keep the lines disconnected.
+    points = []
+    gap = (nan, nan)
+    for start, end in segments:
+        points.extend((start, end, gap, start[::-1], end[::-1], gap))
     x, y = zip(*points)
     ListPlot(x, y, points=0, lines=True, **style)
 
@@ -41,6 +44,9 @@ def SpacetimeDiagram(*, length=0, time=0, v=0, grid=True,
     def guide_start(fixed):
         return lower/gamma - v*fixed
 
+    def line(x, ct, *, interval=(0, 7), **style):
+        ParametricPlot(x, ct, interval=interval, samples=2, **style)
+
     with Plot(x=(lower, upper), y=(lower, upper), width=width, height=height,
               xlabel='', ylabel='', show=show) as diagram:
         for axis in ('xaxis', 'yaxis'):
@@ -50,8 +56,9 @@ def SpacetimeDiagram(*, length=0, time=0, v=0, grid=True,
                            gridcolor='#181818', gridwidth=0.5, ticks=''),
             )
         if grid:
-            # Sample the visible branches directly from their equations.
+            moving_grid = []
             for i in ticks:
+                # Sample the visible hyperbolas directly from their equations.
                 bound = sqrt(upper**2 - i**2)
                 branch = sqrt(u**2 + i**2)
                 ParametricPlot(branch, u, interval=(lower, bound), samples=120,
@@ -59,31 +66,20 @@ def SpacetimeDiagram(*, length=0, time=0, v=0, grid=True,
                 ParametricPlot(u, branch, interval=(lower, bound), samples=120,
                                color='darkslategray', line_width=1)
 
-            # Lines of constant t' and constant x' continue to the left/bottom
-            # plot edges; the far endpoints are clipped at the top/right edges.
-            moving_grid = []
-            for i in ticks:
                 # Solve ct' = gamma * (ct - v*x) at the left edge.
-                start, end = (lower, i/gamma + v*lower), boost(upper, i)
-                # Swap x and ct for the other family of gridlines.
-                moving_grid.extend(((start, end), (start[::-1], end[::-1])))
-            _segments(moving_grid, color='darkslategray', line_width=1, dash='2px,5px')
+                moving_grid.append(((lower, i/gamma + v*lower), boost(upper, i)))
+            _reflected_segments(moving_grid, color='darkslategray', line_width=1, dash='2px,5px')
 
-        ParametricPlot(u, u, interval=(0, upper*sqrt(2)),
-                       color='gray', dash='10px,5px', name='light: x = ct', samples=2)
-        ParametricPlot(*boost(u, 0), interval=(0, 7),
-                       color='white', line_width=1.5, name="x' axis", samples=2)
-        ParametricPlot(*boost(0, u), interval=(0, 7),
-                       color='white', line_width=1.5, name="ct' axis", samples=2)
-        ParametricPlot(*boost(length, u),
-                       interval=(guide_start(length), 7), color='lightblue',
-                       line_width=1.5, name="constant x' = length", samples=2)
+        line(u, u, interval=(0, upper*sqrt(2)),
+             color='gray', dash='10px,5px', name='light: x = ct')
+        line(*boost(u, 0), color='white', line_width=1.5, name="x' axis")
+        line(*boost(0, u), color='white', line_width=1.5, name="ct' axis")
+        line(*boost(length, u), interval=(guide_start(length), 7),
+             color='lightblue', line_width=1.5, name="constant x' = length")
         at_event_time = boost(u, time)
-        ParametricPlot(*at_event_time,
-                       interval=(guide_start(time), 7), color='lightgreen',
-                       line_width=1.5, name="constant ct' = time", samples=2)
-        ParametricPlot(*at_event_time, interval=(0, length), color='red',
-                       line_width=1.5, name='pencil', samples=2)
+        line(*at_event_time, interval=(guide_start(time), 7),
+             color='lightgreen', line_width=1.5, name="constant ct' = time")
+        line(*at_event_time, interval=(0, length), color='red', line_width=1.5, name='pencil')
         event_x, event_ct = boost(length, time)
         ListPlot([event_x], [event_ct], name='transformed event')
 
@@ -94,13 +90,11 @@ def SpacetimeDiagram(*, length=0, time=0, v=0, grid=True,
         dx = v*dct
         home_ticks, moving_ticks = [], []
         for i in ticks:
-            home_ticks.extend((((i, -tick_half), (i, tick_half)),
-                               ((-tick_half, i), (tick_half, i))))
+            home_ticks.append(((i, -tick_half), (i, tick_half)))
             x, ct = boost(i, 0)
-            start, end = (x - dx, ct - dct), (x + dx, ct + dct)
-            moving_ticks.extend(((start, end), (start[::-1], end[::-1])))
-        _segments(home_ticks, color='gray', line_width=1.5)
-        _segments(moving_ticks, color='white', line_width=1.5)
+            moving_ticks.append(((x - dx, ct - dct), (x + dx, ct + dct)))
+        _reflected_segments(home_ticks, color='gray', line_width=1.5)
+        _reflected_segments(moving_ticks, color='white', line_width=1.5)
 
         # Place home-frame labels beside the primed labels at rest, with a
         # slight offset along each axis so the labels do not overlap at v=0.

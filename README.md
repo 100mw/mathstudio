@@ -48,10 +48,14 @@ is in `mathstudio.py`. The mathematical construction is in `spacetime.py`.
    diagram = SpacetimeDiagram()
    ```
 
-Rerun the setup cell whenever Colab starts a new runtime. The plot uses Colab's
-normal Plotly renderer inside a built-in Jupyter output widget.
+Rerun the setup cell whenever Colab starts a new runtime.
 
 Colab manages its own `ipykernel` and `jupyter-client` versions.
+
+For the diffraction plot, open `Problem17.ipynb` and use the same Colab setup.
+When testing a local change, upload your local `mathstudio.py` in place of the
+GitHub download. If the runtime already imported MathStudio, restart the
+session before rerunning the plot cell.
 
 ## Coordinates and colors
 
@@ -107,6 +111,8 @@ with Plot(x=(-0.5, 6.25), y=(-0.5, 6.25), xlabel='x', ylabel='ct'):
 ```
 
 - Use `**` for powers, `#` for comments, and `range(1, 7)` for integers 1 through 6.
+- Use `Plot(expr, x=(xmin, xmax), y=(ymin, ymax))` to plot an expression
+  in `x` with live sliders for its registered parameters.
 - `ImplicitPlot(Eq(x**2 - y**2, 1))` is equivalent to plotting the expression
   `x**2 - y**2 - 1`. Use `Eq`, since Python's `==` tests equality immediately.
 - `ListPlot([x1, x2], [y1, y2])` plots points; expressions may contain sliders.
