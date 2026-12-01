@@ -185,6 +185,8 @@ class Plot:
         self._displayed = False
         self._show = show
         self._expression_plot = expression is not None
+        self._colab_output = None
+        self._colab_comms = set()
         axis_theme = dict(
             automargin=True, linecolor='#506784', ticks='',
             title=dict(standoff=15), zerolinewidth=2,
@@ -264,7 +266,9 @@ class Plot:
             if self.parameters:
                 from IPython.display import display
                 display(self.result)
-                if self.output is not None:
+                if self._colab_output is not None:
+                    display(self._colab_output)
+                else:
                     self._displayed = True
                     self._redraw()
             else:
@@ -288,6 +292,10 @@ class Plot:
                     trace.update(data)
             if self._displayed:
                 self._redraw()
+            elif self._colab_comms:
+                data = {'figure': self.figure.to_json()}
+                for channel in self._colab_comms:
+                    channel.send(data)
 
         for name, spec in self.parameters.items():
             whole_numbers = all(value.is_integer() for value in (
@@ -303,53 +311,50 @@ class Plot:
             control.observe(partial(update, name), names='value')
             self.sliders[name] = control
 
-        if self._expression_plot and type(get_ipython()).__module__.startswith('google.colab.'):
+        shell = get_ipython()
+        if self._expression_plot and type(shell).__module__.startswith('google.colab.'):
             self.output = None
-            return self._build_colab_output()
+            self._colab_output = self._build_colab_output(shell.kernel.comm_manager)
+        else:
+            self.output = widgets.Output(layout=widgets.Layout(
+                margin='0', padding='0', border='0', width='100%',
+            ))
 
-        self.output = widgets.Output(layout=widgets.Layout(
-            margin='0', padding='0', border='0', width='100%',
-        ))
         stylesheet = widgets.HTML(value=_DARK_PANEL_CSS,
                                   layout=widgets.Layout(display='none'))
+        children = [stylesheet, *self.sliders.values()]
+        if self.output is not None:
+            children.append(self.output)
         panel = widgets.VBox(
-            [stylesheet, *self.sliders.values(), self.output],
+            children,
             layout=widgets.Layout(margin='0', padding='0', border='0',
                                   width='100%', overflow='auto'),
         )
         panel.add_class('mathstudio-dark')
         return panel
 
-    def _build_colab_output(self):
-        """Display the chart and controls directly in Colab's cell output."""
-        from html import escape
-        from json import loads
+    def _build_colab_output(self, comm_manager):
+        """Keep the Plotly chart in Colab's cell output, below the widgets."""
         from uuid import uuid4
 
-        from google.colab import output
-        from IPython.display import HTML, JSON
+        from IPython.display import HTML
         from plotly.offline import get_plotlyjs_version
 
         panel_id = f'mathstudio-{uuid4().hex}'
 
-        def update(values):
-            for name, value in values.items():
-                self.sliders[name].value = value
-            return JSON(loads(self.figure.to_json()))
+        def connect(channel, _message):
+            def ready(_message):
+                self._colab_comms.add(channel)
+                channel.send({'figure': self.figure.to_json()})
 
-        output.register_callback(panel_id, update)
-        controls = ''.join(
-            f'<label style="display:flex;gap:.75em;align-items:center;padding:.25em">'
-            f'{escape(name)}<input name="{escape(name)}" type="range" style="flex:1" '
-            f'min="{control.min}" max="{control.max}" step="{control.step}" '
-            f'value="{control.value}"><output>{control.value:g}</output></label>'
-            for name, control in self.sliders.items()
-        )
+            channel.on_msg(ready)
+            channel.on_close(lambda _message: self._colab_comms.discard(channel))
+
+        comm_manager.register_target(panel_id, connect)
         figure_json = self.figure.to_json().replace('<', r'\u003c')
         plotly_url = f'https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js'
         return HTML(f"""
 <div id="{panel_id}" style="background:#000;color:#eee;overflow:auto">
-  {controls}
   <div role="status">Loading plot…</div>
   <div class="mathstudio-chart"></div>
 </div>
@@ -358,9 +363,9 @@ class Plot:
     const panel = document.getElementById("{panel_id}");
     const chart = panel.querySelector(".mathstudio-chart");
     const status = panel.querySelector("[role=status]");
-    const controls = [...panel.querySelectorAll("input")];
+    let plotly;
     try {{
-        const plotly = await new Promise((resolve, reject) => {{
+        plotly = await new Promise((resolve, reject) => {{
             const script = document.createElement("script");
             script.src = "{plotly_url}";
             script.onload = () => resolve(window.Plotly);
@@ -370,32 +375,20 @@ class Plot:
         const initial = {figure_json};
         await plotly.newPlot(chart, initial.data, initial.layout);
         status.textContent = "";
-        let pending = null;
-        let updating = false;
-        for (const control of controls) {{
-            control.addEventListener("input", async () => {{
-                control.nextElementSibling.value = control.value;
-                pending = Object.fromEntries(controls.map(slider => [slider.name, slider.valueAsNumber]));
-                if (updating) return;
-                updating = true;
-                try {{
-                    while (pending) {{
-                        const values = pending;
-                        pending = null;
-                        const reply = await google.colab.kernel.invokeFunction("{panel_id}", [values], {{}});
-                        const figure = reply.data["application/json"];
-                        await plotly.react(chart, figure.data, figure.layout);
-                        status.textContent = "";
-                    }}
-                }} catch (error) {{
-                    status.textContent = "Could not update the plot. Rerun the cell to reconnect.";
-                }} finally {{
-                    updating = false;
-                }}
-            }});
-        }}
     }} catch (error) {{
         status.textContent = "Could not display the plot. " + error.message;
+        return;
+    }}
+    try {{
+        const channel = await google.colab.kernel.comms.open("{panel_id}");
+        window.addEventListener("pagehide", () => channel.close(), {{once: true}});
+        channel.send({{}});
+        for await (const message of channel.messages) {{
+            const figure = JSON.parse(message.data.figure);
+            await plotly.react(chart, figure.data, figure.layout);
+        }}
+    }} catch (error) {{
+        status.textContent = "Could not connect the sliders. Rerun this cell to reconnect.";
     }}
 }})();
 </script>""")
