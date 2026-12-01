@@ -15,11 +15,12 @@ import plotly.graph_objects as go
 
 __all__ = [
     'Slider', 'ParametricPlot', 'ImplicitPlot', 'ListPlot', 'Plot',
-    'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'exp', 'log', 'sqrt',
+    'sin', 'sinc', 'cos', 'tan', 'asin', 'acos', 'atan', 'exp', 'log', 'sqrt',
     'Abs', 'pi', 'E', 'symbols', 'Eq', 'x', 'y', 't', 'u'
 ]
 
 sin, cos, tan = sp.sin, sp.cos, sp.tan
+sinc = sp.sinc  # sin(x) / x with the continuous value 1 at x = 0.
 asin, acos, atan = sp.asin, sp.acos, sp.atan
 exp, log, sqrt, Abs = sp.exp, sp.log, sp.sqrt, sp.Abs
 pi, E, symbols = sp.pi, sp.E, sp.symbols
@@ -156,9 +157,11 @@ class _Layer:
 
 
 class Plot:
-    """Combine plotting commands on one black canvas with shared sliders.
+    """Plot an expression in x or combine layers with shared sliders.
 
     Example::
+
+        Plot(sin(x), x=(-pi, pi), y=(-1.1, 1.1))
 
         with Plot(x=(-1, 7), y=(-1, 7)) as diagram:
             ParametricPlot(u, u, interval=(0, 7))
@@ -170,8 +173,11 @@ class Plot:
     Use ``show=False`` to build a plot without displaying it.
     """
 
-    def __init__(self, *, x=None, y=None, width=750, height=550,
-                 title=None, xlabel='x', ylabel='y', legend=False, show=True):
+    def __init__(self, expression=None, *, x=None, y=None, width=750, height=550,
+                 title=None, xlabel='x', ylabel='y', legend=False, show=True,
+                 samples=2001):
+        if expression is not None and x is None:
+            x = (-6, 6)
         self.xrange = None if x is None else _interval(x, 'x')
         self.yrange = None if y is None else _interval(y, 'y')
         self.layers, self.parameters = [], {}
@@ -197,14 +203,21 @@ class Plot:
             uirevision='mathstudio',
             xaxis=dict(title=xlabel, zeroline=True, zerolinecolor='#aaaaaa',
                        gridcolor='#202020', constrain='domain'),
-            yaxis=dict(title=ylabel, scaleanchor='x', scaleratio=1,
-                       zeroline=True, zerolinecolor='#aaaaaa', gridcolor='#202020'),
+            yaxis=dict(title=ylabel, zeroline=True,
+                       zerolinecolor='#aaaaaa', gridcolor='#202020'),
             margin=dict(l=55, r=25, t=60 if title else 25, b=50),
         )
         if self.xrange is not None:
             self.layout['xaxis']['range'] = [float(v) for v in self.xrange]
         if self.yrange is not None:
             self.layout['yaxis']['range'] = [float(v) for v in self.yrange]
+        if expression is None:
+            self.layout['yaxis'].update(scaleanchor='x', scaleratio=1)
+        else:
+            variable = _DEFAULT_AXES[0]
+            with self:
+                ParametricPlot(variable, expression, variable=variable,
+                               interval=self.xrange, samples=samples)
 
     def __enter__(self):
         self._token = _active_plot.set(self)
@@ -249,19 +262,32 @@ class Plot:
         if show:
             if self.parameters:
                 from IPython.display import display
+                if self.output is None:
+                    from google.colab import output
+                    output.enable_custom_widget_manager()
                 display(self.result)
-                self._displayed = True
-                self._redraw()
+                if self.output is not None:
+                    self._displayed = True
+                    self._redraw()
             else:
                 self.figure.show()
         return self.result
 
     def _build_widgets(self):
         import ipywidgets as widgets
+        from IPython import get_ipython
 
-        self.output = widgets.Output(layout=widgets.Layout(
-            margin='0', padding='0', border='0', width='100%',
-        ))
+        if type(get_ipython()).__module__.startswith('google.colab.'):
+            # Update the figure over widget comms in Colab. Replaying Plotly
+            # HTML inside an output widget can fail to load its JavaScript.
+            self.figure = go.FigureWidget(self.figure)
+            self.output = None
+            plot_widget = self.figure
+        else:
+            self.output = widgets.Output(layout=widgets.Layout(
+                margin='0', padding='0', border='0', width='100%',
+            ))
+            plot_widget = self.output
         updates = {name: [] for name in self.parameters}
         for trace, layer in zip(self.figure.data, self.layers):
             for symbol in layer.parameters:
@@ -270,17 +296,21 @@ class Plot:
         def update(changed, _change):
             values = {name: control.value for name, control in self.sliders.items()}
             changes = [(trace, layer.data(values)) for trace, layer in updates[changed]]
-            for trace, data in changes:
-                for key, value in data.items():
-                    trace[key] = value
+            with self.figure.batch_update():
+                for trace, data in changes:
+                    trace.update(data)
             if self._displayed:
                 self._redraw()
 
         for name, spec in self.parameters.items():
+            whole_numbers = all(value.is_integer() for value in (
+                spec.minimum, spec.maximum, spec.step, spec.initial,
+            ))
             control = widgets.FloatSlider(
                 value=spec.initial, min=spec.minimum, max=spec.maximum,
                 step=spec.step, description=name, continuous_update=True,
-                readout_format='.3g', style={'description_width': '70px'},
+                readout_format='.0f' if whole_numbers else '.3g',
+                style={'description_width': '70px'},
                 layout=widgets.Layout(width='95%'),
             )
             control.observe(partial(update, name), names='value')
@@ -289,7 +319,7 @@ class Plot:
         stylesheet = widgets.HTML(value=_DARK_PANEL_CSS,
                                   layout=widgets.Layout(display='none'))
         panel = widgets.VBox(
-            [stylesheet, *self.sliders.values(), self.output],
+            [stylesheet, *self.sliders.values(), plot_widget],
             layout=widgets.Layout(margin='0', padding='0', border='0',
                                   width='100%', overflow='auto'),
         )
@@ -297,7 +327,6 @@ class Plot:
         return panel
 
     def _redraw(self):
-        # The notebook's Plotly renderer also works inside Colab's output widget.
         from IPython.display import clear_output
         with self.output:
             clear_output(wait=True)
