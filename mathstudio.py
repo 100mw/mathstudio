@@ -262,16 +262,25 @@ class Plot:
         if show:
             if self.parameters:
                 from IPython.display import display
+
+                if self._in_colab:
+                    from google.colab import output
+
+                    output.enable_custom_widget_manager()
+                    self._redraw()
                 display(self.result)
+                if not self._in_colab:
+                    self._redraw()
                 self._displayed = True
-                self._redraw()
             else:
                 self.figure.show()
         return self.result
 
     def _build_widgets(self):
         import ipywidgets as widgets
+        from IPython import get_ipython
 
+        self._in_colab = type(get_ipython()).__module__.startswith('google.colab.')
         self.output = widgets.Output(layout=widgets.Layout(
             margin='0', padding='0', border='0', width='100%',
         ))
@@ -314,6 +323,16 @@ class Plot:
         return panel
 
     def _redraw(self):
+        if self._in_colab:
+            # Sync the chart through the Output widget model so Colab can
+            # render it even when there is no cell execution to capture.
+            self.output.outputs = ({
+                'output_type': 'display_data',
+                'data': {'text/html': self.figure.to_html(include_plotlyjs='cdn')},
+                'metadata': {},
+            },)
+            return
+
         from IPython.display import clear_output
         with self.output:
             clear_output(wait=True)
