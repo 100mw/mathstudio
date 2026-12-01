@@ -267,11 +267,9 @@ class Plot:
                     from google.colab import output
 
                     output.enable_custom_widget_manager()
-                    self._redraw()
                 display(self.result)
-                if not self._in_colab:
-                    self._redraw()
                 self._displayed = True
+                self._redraw()
             else:
                 self.figure.show()
         return self.result
@@ -312,10 +310,14 @@ class Plot:
             control.observe(partial(update, name), names='value')
             self.sliders[name] = control
 
-        stylesheet = widgets.HTML(value=_DARK_PANEL_CSS,
-                                  layout=widgets.Layout(display='none'))
+        children = [*self.sliders.values(), self.output]
+        # Colab can leave the entire VBox blank when it contains this CSS widget.
+        if not self._in_colab:
+            stylesheet = widgets.HTML(value=_DARK_PANEL_CSS,
+                                      layout=widgets.Layout(display='none'))
+            children.insert(0, stylesheet)
         panel = widgets.VBox(
-            [stylesheet, *self.sliders.values(), self.output],
+            children,
             layout=widgets.Layout(margin='0', padding='0', border='0',
                                   width='100%', overflow='auto'),
         )
@@ -323,16 +325,6 @@ class Plot:
         return panel
 
     def _redraw(self):
-        if self._in_colab:
-            # Sync the chart through the Output widget model so Colab can
-            # render it even when there is no cell execution to capture.
-            self.output.outputs = ({
-                'output_type': 'display_data',
-                'data': {'text/html': self.figure.to_html(include_plotlyjs='cdn')},
-                'metadata': {},
-            },)
-            return
-
         from IPython.display import clear_output
         with self.output:
             clear_output(wait=True)
