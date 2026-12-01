@@ -262,32 +262,19 @@ class Plot:
         if show:
             if self.parameters:
                 from IPython.display import display
-                if self.output is None:
-                    from google.colab import output
-                    output.enable_custom_widget_manager()
                 display(self.result)
-                if self.output is not None:
-                    self._displayed = True
-                    self._redraw()
+                self._displayed = True
+                self._redraw()
             else:
                 self.figure.show()
         return self.result
 
     def _build_widgets(self):
         import ipywidgets as widgets
-        from IPython import get_ipython
 
-        if type(get_ipython()).__module__.startswith('google.colab.'):
-            # Update the figure over widget comms in Colab. Replaying Plotly
-            # HTML inside an output widget can fail to load its JavaScript.
-            self.figure = go.FigureWidget(self.figure)
-            self.output = None
-            plot_widget = self.figure
-        else:
-            self.output = widgets.Output(layout=widgets.Layout(
-                margin='0', padding='0', border='0', width='100%',
-            ))
-            plot_widget = self.output
+        self.output = widgets.Output(layout=widgets.Layout(
+            margin='0', padding='0', border='0', width='100%',
+        ))
         updates = {name: [] for name in self.parameters}
         for trace, layer in zip(self.figure.data, self.layers):
             for symbol in layer.parameters:
@@ -319,7 +306,7 @@ class Plot:
         stylesheet = widgets.HTML(value=_DARK_PANEL_CSS,
                                   layout=widgets.Layout(display='none'))
         panel = widgets.VBox(
-            [stylesheet, *self.sliders.values(), plot_widget],
+            [stylesheet, *self.sliders.values(), self.output],
             layout=widgets.Layout(margin='0', padding='0', border='0',
                                   width='100%', overflow='auto'),
         )
