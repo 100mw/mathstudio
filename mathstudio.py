@@ -317,6 +317,11 @@ class Plot:
 
     def at(self, **values):
         """Evaluate a snapshot at given slider values (defaults to initial values)."""
+        current = self._slider_values(values)
+        drawing = self._drawing(current)
+        return go.Figure(drawing._traces(current), drawing.layout)
+
+    def _slider_values(self, values):
         unknown = values.keys() - self.parameters.keys()
         if unknown:
             raise ValueError('Unknown slider(s): ' + ', '.join(sorted(unknown)))
@@ -330,8 +335,7 @@ class Plot:
         if self._replay is not None and any(
                 not current[name].is_integer() for name in self._replay[0]):
             raise ValueError('Loop sliders must have whole-number values')
-        drawing = self._drawing(current)
-        return go.Figure(drawing._traces(current), drawing.layout)
+        return current
 
     def _drawing(self, values):
         if self._replay is None:
@@ -358,13 +362,26 @@ class Plot:
         from IPython.display import display
 
         if self._in_colab:
-            from google.colab import output
-
-            output.enable_custom_widget_manager()
+            self.result = self._colab_panel()
+            display(self.result)
+            self._displayed = True
+            return self.result
         display(self.result)
         self._displayed = True
         self._redraw()
         return self.result
+
+    def _refresh_figure(self, values, changed):
+        drawing = self._drawing(values)
+        if drawing is not self._figure_drawing:
+            self.figure = go.Figure(drawing._traces(values), drawing.layout)
+            self._figure_drawing = drawing
+            return
+        with self.figure.batch_update():
+            for trace, layer in zip(self.figure.data, drawing.layers):
+                if not changed.isdisjoint(layer.parameters):
+                    data = layer.data(values)
+                    trace.x, trace.y = data['x'], data['y']
 
     def _build_widgets(self):
         import ipywidgets as widgets
@@ -374,6 +391,8 @@ class Plot:
         values = {name: spec.initial for name, spec in self.parameters.items()}
         drawing = self._drawing(values)
         self.figure = go.Figure(drawing._traces(values), drawing.layout)
+        self._figure_drawing = drawing
+        self._setting_colab_sliders = False
         self.output = widgets.Output(layout=widgets.Layout(
             margin='0', padding='0', border='0', width='100%',
         ))
@@ -384,32 +403,24 @@ class Plot:
         update_interval = 0.075
 
         def apply_updates():
-            nonlocal drawing, pending, next_update
+            nonlocal pending, next_update
             pending = None
             changed = changed_sliders.copy()
             changed_sliders.clear()
             values = {name: control.value for name, control in self.sliders.items()}
-            updated_drawing = self._drawing(values)
-            if updated_drawing is drawing:
-                changes = [(trace, layer.data(values))
-                           for trace, layer in zip(self.figure.data, drawing.layers)
-                           if not changed.isdisjoint(layer.parameters)]
-                with self.figure.batch_update():
-                    for trace, data in changes:
-                        trace.x, trace.y = data['x'], data['y']
-            else:
-                self.figure = go.Figure(updated_drawing._traces(values), updated_drawing.layout)
-                drawing = updated_drawing
-            if self._displayed:
+            self._refresh_figure(values, changed)
+            if self._displayed and not self._in_colab:
                 self._redraw()
             next_update = time.monotonic() + update_interval
 
         def queue_update(name, _change):
             nonlocal pending
+            if self._setting_colab_sliders:
+                return
             changed_sliders.add(name)
             if pending is not None:
                 return
-            if self._displayed:
+            if self._displayed and not self._in_colab:
                 try:
                     loop = asyncio.get_running_loop()
                 except RuntimeError:
@@ -457,10 +468,129 @@ class Plot:
         # Timer callbacks may have no notebook message for Output to capture.
         # Publish the renderer's MIME data directly through the widget instead.
         with capture_output(stdout=False, stderr=False) as frame:
-            self.figure.show(renderer='colab' if self._in_colab else None)
+            self.figure.show()
         self.output.outputs = tuple(
             dict(output_type='display_data', data=output.data, metadata=output.metadata)
             for output in frame.outputs
+        )
+
+    def _colab_panel(self):
+        from decimal import Decimal, ROUND_CEILING
+        from html import escape
+        import json
+        from uuid import uuid4
+
+        from google.colab import output
+        from IPython.display import HTML, JSON
+        from plotly.utils import PlotlyJSONEncoder
+
+        callback = f'mathstudio.update_{uuid4().hex}'
+        values = {name: slider.value for name, slider in self.sliders.items()}
+        controls = []
+        for name, spec in self.parameters.items():
+            low, high, step = map(lambda value: Decimal(str(value)),
+                                  (spec.minimum, spec.maximum, spec.step))
+            ticks = ((high - low) / step).to_integral_value(rounding=ROUND_CEILING)
+            # HTML range inputs can otherwise round an off-step maximum down.
+            slider_max = low + ticks * step
+            label = escape(name)
+            value = values[name]
+            controls.append(
+                f'<label style="display:flex;align-items:center;gap:0.75rem">'
+                f'<span style="min-width:70px">{label}</span>'
+                f'<input aria-label="{label}" aria-valuemax="{high}" type="range" name="{label}" '
+                f'min="{low}" max="{slider_max}" step="{step}" data-max="{high}" '
+                f'value="{value}" data-value="{value}" style="flex:1">'
+                f'<output style="min-width:4em">{value:g}</output></label>'
+            )
+
+        def update(requested, previous):
+            current = self._slider_values(requested)
+            previous = self._slider_values(previous)
+            changed = {name for name in current if current[name] != previous[name]}
+            changed_in_kernel = {name for name, slider in self.sliders.items()
+                                 if current[name] != slider.value}
+            if changed_in_kernel:
+                self._refresh_figure(current, changed_in_kernel)
+                self._setting_colab_sliders = True
+                try:
+                    for name in changed_in_kernel:
+                        self.sliders[name].value = current[name]
+                finally:
+                    self._setting_colab_sliders = False
+            if self._replay is not None and changed.intersection(self._replay[0]):
+                # A loop slider can change the number and type of traces.
+                return JSON({'figure': json.loads(self.figure.to_json())})
+
+            drawing = self._drawing(current)
+            indices = [index for index, layer in enumerate(drawing.layers)
+                       if not changed.isdisjoint(layer.parameters)]
+            patch = {
+                'indices': indices,
+                'x': [self.figure.data[index].x for index in indices],
+                'y': [self.figure.data[index].y for index in indices],
+            }
+            return JSON(json.loads(json.dumps(patch, cls=PlotlyJSONEncoder)))
+
+        output.register_callback(callback, update)
+        script = """
+        (() => {
+            const chart = document.getElementById('{plot_id}');
+            const panel = chart.closest('.mathstudio-colab');
+            const sliders = [...panel.querySelectorAll('input[type="range"]')];
+            const status = panel.querySelector('[role="status"]');
+            const read = () => Object.fromEntries(
+                sliders.map(slider => [slider.name, Number(slider.dataset.value)]));
+            let applied = read();
+            let updating = false;
+            let pending = false;
+
+            async function update() {
+                pending = true;
+                if (updating) return;
+                updating = true;
+                try {
+                    while (pending) {
+                        pending = false;
+                        const values = read();
+                        if (sliders.every(slider => values[slider.name] === applied[slider.name])) {
+                            continue;
+                        }
+                        const reply = await google.colab.kernel.invokeFunction(
+                            '__CALLBACK__', [values, applied], {});
+                        const result = reply.data['application/json'];
+                        if (result.figure) {
+                            await Plotly.react(chart, result.figure.data, result.figure.layout);
+                        } else if (result.indices.length) {
+                            await Plotly.restyle(chart, {x: result.x, y: result.y}, result.indices);
+                        }
+                        applied = values;
+                        status.textContent = '';
+                    }
+                } catch (error) {
+                    status.textContent = 'Could not update the plot. ' + error.message;
+                } finally {
+                    updating = false;
+                }
+            }
+
+            for (const slider of sliders) {
+                slider.setAttribute('aria-valuetext', slider.dataset.value);
+                slider.addEventListener('input', () => {
+                    const value = Math.min(slider.valueAsNumber, Number(slider.dataset.max));
+                    slider.dataset.value = value;
+                    slider.setAttribute('aria-valuetext', value);
+                    slider.nextElementSibling.value = Number(value.toPrecision(8));
+                    update();
+                });
+            }
+        })();
+        """.replace('__CALLBACK__', callback)
+        graph = self.figure.to_html(full_html=False, include_plotlyjs='cdn',
+                                    post_script=script)
+        return HTML(
+            '<div class="mathstudio-colab" style="overflow:auto">'
+            f'{"".join(controls)}<div role="status"></div>{graph}</div>'
         )
 
 
