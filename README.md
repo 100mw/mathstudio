@@ -111,18 +111,29 @@ with Plot(x=(-0.5, 6.25), y=(-0.5, 6.25), xlabel='x', ylabel='ct'):
 ```
 
 - Use `**` for powers, `#` for comments, and `range(1, 7)` for integers 1 through 6.
+- `Sum(expr, j, start, end)` sums over `j`, including both endpoints.
 - Use `Plot(expr, x=(xmin, xmax), y=(ymin, ymax))` to plot an expression
   in `x` with live sliders for its registered parameters.
 - `ImplicitPlot(Eq(x**2 - y**2, 1))` is equivalent to plotting the expression
   `x**2 - y**2 - 1`. Use `Eq`, since Python's `==` tests equality immediately.
+  Use `x=(xmin, xmax)` and `y=(ymin, ymax)` to restrict the contour to a
+  rectangle. The bounds can depend on sliders, as in `y=(time - 0.1, time + 0.1)`.
 - `ListPlot([x1, x2], [y1, y2])` plots points; expressions may contain sliders.
-- `ParametricPlot` accepts `line_width`, `dash`, and `name`. The curve parameter
-  defaults to `u`. Pass `variable=t` to use `t` as the parameter symbol. The
+- `ParametricPlot` accepts `line_width`, `dash`, and `name`. It infers the curve
+  parameter from the sole non-slider symbol in the coordinates and uses `u`
+  when there are none. Pass `variable=t` to specify the parameter explicitly. The
   interval defaults to `(0, 2*pi)` and may contain sliders, as in
-  `interval=(0, length)`. Straight lines can use `samples=2`.
-  Curves default to 600 samples.
-- Every command in one `with Plot(...)` block shares axes and sliders. Outside a
-  block, `ParametricPlot` displays a standalone plot.
+  `interval=(0, length)`. If both coordinates are linear in the curve parameter,
+  the default is two endpoints. Other formulas default to 600 samples.
+- Plot commands in the same notebook cell share axes and sliders. The first
+  command sets the shared layout. Use `with Plot(...)` for explicit groups, or
+  `show=False` to get a standalone plot immediately without displaying it.
+- A named range such as `r=(0, length, 2)` sets the parameter, interval, and
+  optional sample count. `ParametricPlot(width=500, height=400)` resizes the shared figure.
+- After importing MathStudio in a setup cell, start a drawing cell with
+  `%%mathstudio n` to replay it when the whole-number slider `n` changes.
+  Declare `n` with `Slider` in that cell and use it in ordinary loops such as
+  `for k in range(n)`. Use the cell for drawing code that can be run repeatedly.
 - `SpacetimeDiagram(show=False)` builds without displaying. Its `.figure` and
   `.sliders` expose the live objects; `.at(v=0.6, length=2, time=1)` makes a static
   Plotly snapshot using initial values for omitted sliders.

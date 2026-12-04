@@ -1,30 +1,30 @@
 """Small mathematical plotting commands for VS Code notebooks and Colab.
 
-Requires numpy, sympy, plotly, and ipywidgets. Plot commands in a notebook
+Requires numpy, contourpy, sympy, plotly, and ipywidgets. Plot commands in a notebook
 cell share axes and live sliders. Use ``with Plot(...)`` for explicit groups.
 """
+import asyncio
 import math
+import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache, partial
 
 import numpy as np
-import sympy as sp
 import plotly.graph_objects as go
+import sympy as sp
+from contourpy import contour_generator
 
 __all__ = [
     'Slider', 'ParametricPlot', 'ImplicitPlot', 'ListPlot', 'Plot',
-    'sin', 'sinc', 'cos', 'tan', 'asin', 'acos', 'atan', 'exp', 'log', 'sqrt',
-    'Abs', 'pi', 'E', 'I', 'Sum', 'Re', 'Im', 'When', 'symbols', 'Eq', 'x', 'y', 't', 'u',
+    'sin', 'cos', 'exp', 'sqrt', 'pi', 'I', 'Sum', 'Re', 'Im',
+    'symbols', 'Eq', 'x', 'y', 't', 'u',
     'yellow', 'red', 'cyan',
 ]
 
-sin, cos, tan = sp.sin, sp.cos, sp.tan
-sinc = sp.sinc  # sin(x) / x with the continuous value 1 at x = 0.
-asin, acos, atan = sp.asin, sp.acos, sp.atan
-exp, log, sqrt, Abs = sp.exp, sp.log, sp.sqrt, sp.Abs
-pi, E, symbols = sp.pi, sp.E, sp.symbols
+sin, cos, exp, sqrt = sp.sin, sp.cos, sp.exp, sp.sqrt
+pi, symbols = sp.pi, sp.symbols
 I, Re, Im = sp.I, sp.re, sp.im
 yellow, red, cyan = 'yellow', 'red', 'cyan'
 Eq = sp.Eq
@@ -40,15 +40,6 @@ def Sum(expression, index, start, end):
     return sp.Sum(expression, (index, start, end))
 
 
-def When(condition, value, otherwise=sp.nan):
-    """Choose a value using a condition that can depend on sliders.
-
-    By default the other value is NaN, which leaves a gap in a plot.
-    Pass ``otherwise=0`` to omit a term from a sum.
-    """
-    return sp.Piecewise((value, condition), (otherwise, True))
-
-
 @dataclass(frozen=True)
 class _SliderSpec:
     minimum: float
@@ -61,6 +52,7 @@ class _SliderSpec:
         return all(value.is_integer() for value in (
             self.minimum, self.maximum, self.step, self.initial,
         ))
+
 
 _sliders = ContextVar('mathstudio_sliders', default={})
 _active_plot = ContextVar('mathstudio_plot', default=None)
@@ -175,6 +167,12 @@ def _parameters(free):
     return params
 
 
+@lru_cache(maxsize=256)
+def _compile(arguments, expressions):
+    # Reuse compiled formulas across layers and redraws.
+    return sp.lambdify(arguments, expressions, 'numpy', docstring_limit=0)
+
+
 def _array(value, shape):
     array = np.asarray(value, dtype=float)
     return np.broadcast_to(np.where(np.isfinite(array), array, np.nan), shape)
@@ -184,12 +182,13 @@ def _array(value, shape):
 class _Layer:
     trace: dict
     evaluate: Callable
-    parameters: tuple[sp.Symbol, ...]
+    parameters: tuple[str, ...]
     _static_data: dict | None = None
 
     def data(self, values):
         if self.parameters:
-            return self.evaluate(*(values[str(symbol)] for symbol in self.parameters))
+            # Use NumPy's NaN/inf handling even for slider-only subexpressions.
+            return self.evaluate(*(np.float64(values[name]) for name in self.parameters))
         if self._static_data is None:
             self._static_data = self.evaluate()
         return self._static_data
@@ -208,28 +207,61 @@ class Plot:
 
     ``diagram.figure`` is the live figure; ``diagram.sliders`` holds controls.
     Plots use Plotly's SVG traces with live sliders and zoom/pan controls.
+    VS Code and Colab display live plots through the notebook's Plotly renderer.
     ``diagram.at(v=0.6)`` returns a static figure without changing the sliders.
     Use ``show=False`` to build a plot without displaying it.
+    In a notebook cell, ``Plot(x=..., y=..., width=..., height=...)`` updates
+    the shared figure. Only the supplied layout options are changed.
+    Set ``line_width`` and ``dash`` on ``Plot(expression, ...)`` to style its curve.
+    In a ``with Plot(...)`` group, set these options on each plotting command.
     """
 
-    def __init__(self, expression=None, *, x=None, y=None, width=750, height=550,
-                 title=None, xlabel='x', ylabel='y', legend=False, show=True,
-                 samples=2001):
-        if expression is not None and x is None:
-            x = (-6, 6)
-        self.xrange = None if x is None else _interval(x, 'x')
-        self.yrange = None if y is None else _interval(y, 'y')
+    def __new__(cls, *args, show=True, **kwargs):
+        plot = (_active_plot.get() or _cell_plot) if show else None
+        if type(plot) is cls:
+            return plot
+        return super().__new__(cls)
+
+    def __init__(self, expression=None, *, x=None, y=None, width=None, height=None,
+                 title=None, xlabel=None, ylabel=None, legend=None, show=True,
+                 samples=2001, line_width=3, dash=None):
+        shared = self is _active_plot.get() or self is _cell_plot
+        if not shared:
+            self._initialize(expression, show)
+            if expression is not None and x is None:
+                x = (-6, 6)
+        self._set_layout(x=x, y=y, width=width, height=height, title=title,
+                         xlabel=xlabel, ylabel=ylabel, legend=legend)
+        if expression is not None:
+            variable = _DEFAULT_AXES[0]
+            token = _active_plot.set(self)
+            try:
+                ParametricPlot(variable, expression, variable=variable,
+                               interval=self.xrange or (-6, 6), samples=samples,
+                               line_width=line_width, dash=dash)
+            finally:
+                _active_plot.reset(token)
+        if not shared:
+            shell = _notebook_shell() if show else None
+            if shell is not None:
+                _start_cell_plot(shell, self)
+            elif expression is not None:
+                self.display(show=show)
+
+    def _initialize(self, expression, show):
+        self.xrange, self.yrange = None, None
         self.layers, self.parameters = [], {}
         self.figure, self.result, self.sliders = None, None, {}
         self._replay = None
         self._displayed = False
         self._show = show
+        self._tokens = []
         axis_theme = dict(
             automargin=True, linecolor='#506784', ticks='',
             title=dict(standoff=15), zerolinewidth=2,
         )
         self.layout = dict(
-            title=title, width=width, height=height,
+            title=None, width=750, height=550,
             template=dict(
                 layout=dict(
                     autotypenumbers='strict', hovermode='closest',
@@ -239,49 +271,44 @@ class Plot:
                 data=dict(scatter=[dict(marker=dict(line=dict(color='#283442')))]),
             ),
             paper_bgcolor='#000000', plot_bgcolor='#000000',
-            font=dict(color='#eeeeee'), showlegend=legend,
+            font=dict(color='#eeeeee'), showlegend=False,
             uirevision='mathstudio',
-            xaxis=dict(title=xlabel, zeroline=True, zerolinecolor='#aaaaaa',
+            xaxis=dict(title='x', zeroline=True, zerolinecolor='#aaaaaa',
                        gridcolor='#202020', constrain='domain'),
-            yaxis=dict(title=ylabel, zeroline=True,
+            yaxis=dict(title='y', zeroline=True,
                        zerolinecolor='#aaaaaa', gridcolor='#202020'),
-            margin=dict(l=55, r=25, t=60 if title else 25, b=50),
+            margin=dict(l=55, r=25, t=25, b=50),
         )
-        if self.xrange is not None:
-            self.layout['xaxis']['range'] = [float(v) for v in self.xrange]
-        if self.yrange is not None:
-            self.layout['yaxis']['range'] = [float(v) for v in self.yrange]
         if expression is None:
             self.layout['yaxis'].update(scaleanchor='x', scaleratio=1)
-        else:
-            variable = _DEFAULT_AXES[0]
-            token = _active_plot.set(self)
-            try:
-                ParametricPlot(variable, expression, variable=variable,
-                               interval=self.xrange, samples=samples)
-            finally:
-                _active_plot.reset(token)
-            shell = _notebook_shell() if show else None
-            if shell is None:
-                self.display(show=show)
-            elif _cell_plot is None:
-                _start_cell_plot(shell, self)
-            else:
-                _cell_plot._add(self.layers[0])
-                self.display(show=False)
+
+    def _set_layout(self, *, x=None, y=None, width=None, height=None, title=None,
+                    xlabel=None, ylabel=None, legend=None):
+        ranges = {axis: _interval(bounds, axis) for axis, bounds in (('x', x), ('y', y))
+                  if bounds is not None}
+        for axis, bounds in ranges.items():
+            setattr(self, f'{axis}range', bounds)
+            self.layout[f'{axis}axis']['range'] = [float(value) for value in bounds]
+        for axis, label in (('xaxis', xlabel), ('yaxis', ylabel)):
+            if label is not None:
+                self.layout[axis]['title'] = label
+        self.layout.update({key: value for key, value in (
+            ('width', width), ('height', height), ('title', title), ('showlegend', legend),
+        ) if value is not None})
+        if title is not None:
+            self.layout['margin']['t'] = 60 if title else 25
 
     def __enter__(self):
-        self._token = _active_plot.set(self)
+        self._tokens.append(_active_plot.set(self))
         return self
 
     def __exit__(self, exc_type, exc, traceback):
-        _active_plot.reset(self._token)
-        if exc_type is None:
+        _active_plot.reset(self._tokens.pop())
+        if exc_type is None and self is not _cell_plot and self is not _active_plot.get():
             self.display(show=self._show)
 
     def _add(self, layer):
-        for symbol in layer.parameters:
-            name = str(symbol)
+        for name in layer.parameters:
             spec = _sliders.get()[name]
             if name in self.parameters and self.parameters[name] != spec:
                 raise ValueError(f'Slider {name} was redefined within this plot')
@@ -300,23 +327,28 @@ class Plot:
             if not math.isfinite(value) or not spec.minimum <= value <= spec.maximum:
                 raise ValueError(f'{name} must be between {spec.minimum} and {spec.maximum}')
             current[name] = value
-        drawing = self
-        if self._replay is not None:
-            names, replay = self._replay
-            counts = tuple(current[name] for name in names)
-            if not all(value.is_integer() for value in counts):
-                raise ValueError('Loop sliders must have whole-number values')
-            drawing = replay(counts)
-        return go.Figure(
-            data=[layer.trace | layer.data(current) for layer in drawing.layers],
-            layout=drawing.layout,
-        )
+        if self._replay is not None and any(
+                not current[name].is_integer() for name in self._replay[0]):
+            raise ValueError('Loop sliders must have whole-number values')
+        drawing = self._drawing(current)
+        return go.Figure(drawing._traces(current), drawing.layout)
+
+    def _drawing(self, values):
+        if self._replay is None:
+            return self
+        names, replay = self._replay
+        return replay(tuple(values[name] for name in names))
+
+    def _traces(self, values):
+        return [layer.trace | layer.data(values) for layer in self.layers]
 
     def display(self, *, show=True):
         """Build the live display. Notebook widgets need a running Python kernel."""
         if self.result is None:
-            self.figure = self.at()
-            self.result = self._build_widgets() if self.parameters else self.figure
+            if self.parameters:
+                self.result = self._build_widgets()
+            else:
+                self.figure = self.result = self.at()
         if not show:
             return self.result
         if not self.parameters:
@@ -339,26 +371,55 @@ class Plot:
         from IPython import get_ipython
 
         self._in_colab = type(get_ipython()).__module__.startswith('google.colab.')
+        values = {name: spec.initial for name, spec in self.parameters.items()}
+        drawing = self._drawing(values)
+        self.figure = go.Figure(drawing._traces(values), drawing.layout)
         self.output = widgets.Output(layout=widgets.Layout(
             margin='0', padding='0', border='0', width='100%',
         ))
-        if self._replay is None:
-            updates = {name: [] for name in self.parameters}
-            for trace, layer in zip(self.figure.data, self.layers):
-                for symbol in layer.parameters:
-                    updates[str(symbol)].append((trace, layer))
 
-        def update(changed, _change):
+        pending = None
+        changed_sliders = set()
+        next_update = 0
+        update_interval = 0.075
+
+        def apply_updates():
+            nonlocal drawing, pending, next_update
+            pending = None
+            changed = changed_sliders.copy()
+            changed_sliders.clear()
             values = {name: control.value for name, control in self.sliders.items()}
-            if self._replay is not None:
-                self.figure = self.at(**values)
-            else:
-                changes = [(trace, layer.data(values)) for trace, layer in updates[changed]]
+            updated_drawing = self._drawing(values)
+            if updated_drawing is drawing:
+                changes = [(trace, layer.data(values))
+                           for trace, layer in zip(self.figure.data, drawing.layers)
+                           if not changed.isdisjoint(layer.parameters)]
                 with self.figure.batch_update():
                     for trace, data in changes:
-                        trace.update(data)
+                        trace.x, trace.y = data['x'], data['y']
+            else:
+                self.figure = go.Figure(updated_drawing._traces(values), updated_drawing.layout)
+                drawing = updated_drawing
             if self._displayed:
                 self._redraw()
+            next_update = time.monotonic() + update_interval
+
+        def queue_update(name, _change):
+            nonlocal pending
+            changed_sliders.add(name)
+            if pending is not None:
+                return
+            if self._displayed:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    # Batch events before evaluating layers so a fast drag cannot queue old frames.
+                    delay = max(0, next_update - time.monotonic())
+                    pending = loop.call_later(delay, apply_updates)
+                    return
+            apply_updates()
 
         loop_sliders = self._replay[0] if self._replay is not None else ()
         for name, spec in self.parameters.items():
@@ -373,7 +434,7 @@ class Plot:
                 style={'description_width': '70px'},
                 layout=widgets.Layout(width='95%'),
             )
-            control.observe(partial(update, name), names='value')
+            control.observe(partial(queue_update, name), names='value')
             self.sliders[name] = control
 
         children = [*self.sliders.values(), self.output]
@@ -391,10 +452,16 @@ class Plot:
         return panel
 
     def _redraw(self):
-        from IPython.display import clear_output
-        with self.output:
-            clear_output(wait=True)
-            self.figure.show()
+        from IPython.utils.capture import capture_output
+
+        # Timer callbacks may have no notebook message for Output to capture.
+        # Publish the renderer's MIME data directly through the widget instead.
+        with capture_output(stdout=False, stderr=False) as frame:
+            self.figure.show(renderer='colab' if self._in_colab else None)
+        self.output.outputs = tuple(
+            dict(output_type='display_data', data=output.data, metadata=output.metadata)
+            for output in frame.outputs
+        )
 
 
 def _notebook_shell():
@@ -426,7 +493,7 @@ def _live_plot_cell(line, cell):
     sliders = _sliders.get().copy()
 
     def draw(counts):
-        plot = Plot()
+        plot = Plot(show=False)
         slider_token = _sliders.set(sliders.copy())
         plot_token = _active_plot.set(plot)
         live_token = _live_cell.set((plot, dict(zip(names, counts))))
@@ -471,7 +538,7 @@ def _start_cell_plot(shell, plot):
         global _cell_plot
         shell.events.unregister('post_run_cell', finish)
         _cell_plot = None
-        if result is not None and result.success:
+        if result is not None and result.success and plot.layers:
             plot.display()
 
     shell.events.register('post_run_cell', finish)
@@ -482,14 +549,10 @@ def _submit(layer, *, show=True, **plot_options):
     if plot is not None:
         plot._add(layer)
         return layer
-    shell = _notebook_shell() if show else None
-    if shell is not None:
-        if _cell_plot is None:
-            _start_cell_plot(shell, Plot(**plot_options))
-        _cell_plot._add(layer)
-        return None
-    plot = Plot(**plot_options)
+    plot = _cell_plot if show and _cell_plot is not None else Plot(show=show, **plot_options)
     plot._add(layer)
+    if plot is _cell_plot:
+        return None
     return plot.display(show=show)
 
 
@@ -499,20 +562,18 @@ def ParametricPlot(x=None, y=None, /, *, interval=None, variable=None, samples=N
     """Plot (x, y) formulas, with sliders for their registered parameters.
 
     ``interval=(start, end)`` can contain sliders, e.g. ``interval=(0, length)``.
-    A named range such as ``r=[start, end]`` also selects the curve parameter.
-    Include a third item for the sample count, as in ``r=[0, 2*pi, 400]``.
+    Nonfinite slider-dependent bounds hide the curve until the bounds are finite.
+    A named range such as ``r=(start, end)`` also selects the curve parameter.
+    Include a third item for the sample count, as in ``r=(0, 2*pi, 400)``.
     If omitted, ``variable`` is inferred from the sole non-slider symbol in
     the coordinates, or defaults to u if there are none.
     Pass ``variable=...`` explicitly when the coordinates are ambiguous.
-    Notebook cells share the first plot's layout. Use ``show=False`` to return
+    Notebook cells share one plot's layout. Use ``show=False`` to return
     a standalone figure or slider VBox, or ``with Plot(...)`` for explicit groups.
     Call ``ParametricPlot(width=500, height=400)`` to resize the shared plot.
-    Use ``samples=2`` for straight lines; curved plots default to 600 points.
+    If ``samples`` is omitted, coordinates linear in the parameter use two
+    endpoints. Other formulas use 600 points.
     """
-    if x is None:
-        x = ranges.pop('x', None)
-    if y is None:
-        y = ranges.pop('y', None)
     layout = {key: value for key, value in (
         ('title', title), ('width', width), ('height', height), ('xlabel', xlabel), ('ylabel', ylabel),
     ) if value is not None}
@@ -520,10 +581,7 @@ def ParametricPlot(x=None, y=None, /, *, interval=None, variable=None, samples=N
         plot = _active_plot.get() or _cell_plot
         if plot is None or not layout or ranges or interval is not None or variable is not None:
             raise ValueError('Provide two coordinates or layout options for the current plot')
-        for axis, label in (('xaxis', 'xlabel'), ('yaxis', 'ylabel')):
-            if label in layout:
-                plot.layout[axis]['title'] = layout.pop(label)
-        plot.layout.update(layout)
+        plot._set_layout(**layout)
         return None
     if x is None or y is None:
         raise ValueError('ParametricPlot needs two coordinates')
@@ -538,7 +596,7 @@ def ParametricPlot(x=None, y=None, /, *, interval=None, variable=None, samples=N
         matching = {symbol for symbol in coordinate_symbols if str(symbol) == parameter}
         if len(matching) > 1:
             raise ValueError(f'More than one curve symbol is named {parameter}')
-        variable = next(iter(matching), sp.Symbol(parameter, real=True))
+        variable = matching.pop() if matching else sp.Symbol(parameter, real=True)
         interval = range_values[:2]
         if len(range_values) == 3:
             if samples is not None:
@@ -556,17 +614,20 @@ def ParametricPlot(x=None, y=None, /, *, interval=None, variable=None, samples=N
     bound_symbols = bounds[0].free_symbols | bounds[1].free_symbols
     if variable in bound_symbols:
         raise ValueError('Parameter bounds cannot depend on the curve variable')
-    samples = 600 if samples is None else samples
+    if samples is None:
+        linear = all(expr.is_polynomial(variable) and not expr.diff(variable).has(variable)
+                     for expr in (x, y))
+        samples = 2 if linear else 600
     if not isinstance(samples, int) or not 2 <= samples <= 10000:
         raise ValueError('samples must be an integer between 2 and 10000')
     params = _parameters((coordinate_symbols | bound_symbols) - {variable})
-    coords = sp.lambdify((variable, *params), (x, y), 'numpy', docstring_limit=0)
+    coords = _compile((variable, *params), (x, y))
 
     def sample(low, high):
         return np.array([low, high]) if samples == 2 else np.linspace(low, high, samples)
 
     if bound_symbols:
-        ends = sp.lambdify(params, bounds, 'numpy', docstring_limit=0)
+        ends = _compile(params, bounds)
     else:
         fixed_grid = sample(*map(float, bounds))
 
@@ -574,11 +635,10 @@ def ParametricPlot(x=None, y=None, /, *, interval=None, variable=None, samples=N
         if bound_symbols:
             with np.errstate(all='ignore'):
                 low, high = map(float, ends(*args))
-            if ranges and not all(map(math.isfinite, (low, high))):
-                return dict(x=np.full(samples, np.nan), y=np.full(samples, np.nan))
-            # Slider-dependent bounds can coincide, as for a zero-length pencil.
-            if not all(map(math.isfinite, (low, high))) or low > high:
-                raise ValueError('The parameter interval must be finite and nondecreasing')
+            if not all(map(math.isfinite, (low, high))):
+                return dict(x=[], y=[])
+            if low > high:
+                raise ValueError('The parameter interval must be nondecreasing')
             grid = sample(low, high)
         else:
             grid = fixed_grid
@@ -592,47 +652,106 @@ def ParametricPlot(x=None, y=None, /, *, interval=None, variable=None, samples=N
 
     trace = dict(type='scatter', mode='lines', name=name, showlegend=name is not None,
                  line=dict(color=color, width=line_width, dash=dash))
-    return _submit(_Layer(trace, evaluate, params), show=show, **layout)
+    return _submit(_Layer(trace, evaluate, tuple(map(str, params))), show=show, **layout)
 
 
 def ImplicitPlot(expression, *, x=None, y=None, variables=None, samples=220,
-                 color='darkslategray', line_width=1, name=None, show=True):
+                 color='darkslategray', line_width=1, dash=None, name=None, show=True):
     """Plot expression = 0, or Eq(left, right), on a rectangular grid.
 
     Use ** for powers and Eq(a, b) for an equation; Python's == tests equality.
-    x and y specify numeric intervals, defaulting to the enclosing Plot ranges.
+    x and y specify intervals, defaulting to the enclosing Plot ranges.
+    Bounds may use registered sliders, e.g. ``y=(height - 0.1, height + 0.1)``.
+    A slider interval with equal bounds temporarily hides the contour.
+    Axis symbols are inferred from the expression's free symbols, excluding sliders.
+    A symbol named x goes on the horizontal axis and y on the vertical axis.
+    Other symbols are ordered by name. Pass ``variables=(horizontal, vertical)``
+    to specify the axes explicitly.
+    Use ``line_width`` and ``dash`` to style the contour.
     """
     expression = sp.sympify(expression)
     if expression is sp.true or expression is sp.false:
         raise ValueError('Use Eq(left, right) or left - right, rather than ==')
     if isinstance(expression, sp.Equality):
         expression = expression.lhs - expression.rhs
-    vx, vy = _DEFAULT_AXES if variables is None else variables
+    if variables is None:
+        candidates = {symbol for symbol in expression.free_symbols
+                      if str(symbol) not in _sliders.get()}
+        if len(candidates) > 2:
+            names = ', '.join(sorted(map(str, candidates)))
+            raise ValueError(f'Cannot infer the plot axes from {names}. Pass variables= explicitly.')
+        if len(candidates) == 2:
+            vx, vy = sorted(
+                candidates, key=lambda symbol: (str(symbol) != 'x', str(symbol) == 'y', str(symbol)),
+            )
+        else:
+            vx, vy = _DEFAULT_AXES
+            if candidates:
+                symbol, = candidates
+                if str(symbol) == 'y':
+                    vy = symbol
+                else:
+                    vx = symbol
+    else:
+        vx, vy = variables
     plot = _active_plot.get()
     if plot is None and show:
         plot = _cell_plot
     if plot is not None:
         x = plot.xrange if x is None else x
         y = plot.yrange if y is None else y
-    xb = _interval((-6, 6) if x is None else x, 'x')
-    yb = _interval((-6, 6) if y is None else y, 'y')
+    xb = _interval((-6, 6) if x is None else x, 'x', symbolic=True)
+    yb = _interval((-6, 6) if y is None else y, 'y', symbolic=True)
     if not isinstance(samples, int) or not 20 <= samples <= 1000:
         raise ValueError('samples must be an integer between 20 and 1000')
-    params = _parameters(expression.free_symbols - {vx, vy})
-    fun = sp.lambdify((vx, vy, *params), expression, 'numpy', docstring_limit=0)
-    gx, gy = np.linspace(*map(float, xb), samples), np.linspace(*map(float, yb), samples)
-    xx, yy = np.meshgrid(gx, gy, copy=False)
+    axes = {vx, vy}
+    bound_symbols = set().union(*(bound.free_symbols for bound in (*xb, *yb)))
+    if bound_symbols & axes:
+        raise ValueError('Contour bounds cannot depend on the plot variables')
+    params = _parameters((expression.free_symbols - axes) | bound_symbols)
+    fun = _compile((vx, vy, *params), expression)
+
+    def make_grid(x_low, x_high, y_low, y_high):
+        gx = np.linspace(x_low, x_high, samples)
+        gy = np.linspace(y_low, y_high, samples)
+        return gx, gy
+
+    if bound_symbols:
+        bounds = _compile(params, (*xb, *yb))
+    else:
+        fixed_grid = make_grid(*map(float, (*xb, *yb)))
 
     def evaluate(*args):
         with np.errstate(all='ignore'):
-            z = _array(fun(xx, yy, *args), xx.shape)
-        return dict(x=gx, y=gy, z=z)
+            if bound_symbols:
+                x_low, x_high, y_low, y_high = map(float, bounds(*args))
+                if not (all(map(math.isfinite, (x_low, x_high, y_low, y_high)))
+                        and x_low <= x_high and y_low <= y_high):
+                    raise ValueError('Contour bounds must be finite and nondecreasing')
+                if x_low == x_high or y_low == y_high:
+                    return dict(x=[], y=[])
+                gx, gy = make_grid(x_low, x_high, y_low, y_high)
+            else:
+                gx, gy = fixed_grid
+            # Broadcast after evaluation so expressions in one axis stay one-dimensional.
+            z = np.asarray(fun(gx[None, :], gy[:, None], *args), dtype=float)
+            if z.shape != (samples, samples):
+                z = np.broadcast_to(z, (samples, samples))
+        generator = contour_generator(gx, gy, z, corner_mask=False, line_type='ChunkCombinedNan')
+        points, = generator.lines(0)[0]
 
-    trace = dict(type='contour', contours=dict(start=0, end=0, size=1, coloring='none'),
-                 autocontour=False, showscale=False, hoverinfo='skip',
-                 line=dict(color=color, width=line_width),
+        # Isolated points keep the grid bounds in Plotly's autorange without drawing lines.
+        extent = np.array([[gx[0], gy[0]], [np.nan, np.nan], [gx[-1], gy[-1]]])
+        if points is not None:
+            points = np.concatenate((points, [[np.nan, np.nan]], extent))
+        else:
+            points = extent
+        return dict(x=points[:, 0], y=points[:, 1])
+
+    trace = dict(type='scatter', mode='lines', connectgaps=False, hoverinfo='skip',
+                 line=dict(color=color, width=line_width, dash=dash),
                  name=name, showlegend=name is not None)
-    return _submit(_Layer(trace, evaluate, params), show=show)
+    return _submit(_Layer(trace, evaluate, tuple(map(str, params))), show=show)
 
 
 def ListPlot(x, y, *, color='cyan', points=10, lines=False, line_width=2, dash=None,
@@ -641,6 +760,7 @@ def ListPlot(x, y, *, color='cyan', points=10, lines=False, line_width=2, dash=N
 
     Set ``points=0`` with ``text`` to draw labels without markers.
     Coordinates may include slider expressions and NaN gaps between lines.
+    Set ``lines=True`` to connect the points with a line styled by ``line_width`` and ``dash``.
     """
     xs, ys = tuple(map(sp.sympify, x)), tuple(map(sp.sympify, y))
     if len(xs) != len(ys) or not xs:
@@ -650,7 +770,8 @@ def ListPlot(x, y, *, color='cyan', points=10, lines=False, line_width=2, dash=N
     shape = (len(xs),)
 
     def evaluate(*args):
-        px, py = fun(*args)
+        with np.errstate(all='ignore'):
+            px, py = fun(*args)
         return dict(x=_array(px, shape), y=_array(py, shape))
 
     mode = 'lines+markers' if lines and points else 'lines' if lines else 'markers'
@@ -660,7 +781,7 @@ def ListPlot(x, y, *, color='cyan', points=10, lines=False, line_width=2, dash=N
                  line=dict(color=color, width=line_width, dash=dash),
                  text=text, textfont=dict(color=color, size=text_size),
                  name=name, showlegend=name is not None)
-    return _submit(_Layer(trace, evaluate, params), show=show)
+    return _submit(_Layer(trace, evaluate, tuple(map(str, params))), show=show)
 
 
 _register_notebook_magic()
