@@ -17,7 +17,7 @@ import sympy as sp
 from contourpy import contour_generator
 
 __all__ = [
-    'Slider', 'ParametricPlot', 'ImplicitPlot', 'ListPlot', 'Plot',
+    'Slider', 'ParametricPlot', 'ImplicitPlot', 'ListPlot', 'Plot', 'Background',
     'sin', 'cos', 'exp', 'sqrt', 'pi', 'I', 'Sum', 'Re', 'Im',
     'symbols', 'Eq', 'x', 'y', 't', 'u',
     'yellow', 'red', 'cyan',
@@ -58,6 +58,11 @@ _sliders = ContextVar('mathstudio_sliders', default={})
 _active_plot = ContextVar('mathstudio_plot', default=None)
 _live_cell = ContextVar('mathstudio_live_cell', default=None)
 _cell_plot = None
+
+_BACKGROUND_COLORS = {
+    'black': ('#000000', '#eeeeee', '#aaaaaa', '#202020'),
+    'white': ('#ffffff', '#222222', '#777777', '#e5e5e5'),
+}
 
 _DARK_PANEL_CSS = """
 <style>
@@ -116,6 +121,36 @@ _DARK_PANEL_CSS = """
 }
 </style>
 """
+
+_LIGHT_PANEL_CSS = """
+<style>
+.cell-output-ipywidget-background:has(.mathstudio-light),
+.mathstudio-light,
+.mathstudio-light .widget-output,
+.mathstudio-light .output,
+.mathstudio-light .output_area,
+.mathstudio-light .output_subarea {
+    background: #ffffff !important;
+    color: #222222;
+    margin: 0;
+    padding: 0 !important;
+    border: 0 !important;
+}
+.mathstudio-light {
+    color-scheme: light;
+}
+.mathstudio-light .widget-label,
+.mathstudio-light .widget-readout {
+    color: #222222;
+    background: transparent;
+}
+</style>
+"""
+
+
+def Background(color):
+    """Set the current notebook cell's or Plot group's background to white or black."""
+    Plot()._set_background(color)
 
 
 def Slider(name, minimum, maximum, step, value=None):
@@ -212,6 +247,7 @@ class Plot:
     Use ``show=False`` to build a plot without displaying it.
     In a notebook cell, ``Plot(x=..., y=..., width=..., height=...)`` updates
     the shared figure. Only the supplied layout options are changed.
+    Use ``background='white'`` or ``Background('white')`` to change the background.
     Set ``line_width`` and ``dash`` on ``Plot(expression, ...)`` to style its curve.
     In a ``with Plot(...)`` group, set these options on each plotting command.
     """
@@ -223,15 +259,17 @@ class Plot:
         return super().__new__(cls)
 
     def __init__(self, expression=None, *, x=None, y=None, width=None, height=None,
-                 title=None, xlabel=None, ylabel=None, legend=None, show=True,
+                 title=None, xlabel=None, ylabel=None, legend=None, background=None, show=True,
                  samples=2001, line_width=3, dash=None):
         shared = self is _active_plot.get() or self is _cell_plot
         if not shared:
             self._initialize(expression, show)
+            if background is None:
+                background = 'black'
             if expression is not None and x is None:
                 x = (-6, 6)
         self._set_layout(x=x, y=y, width=width, height=height, title=title,
-                         xlabel=xlabel, ylabel=ylabel, legend=legend)
+                         xlabel=xlabel, ylabel=ylabel, legend=legend, background=background)
         if expression is not None:
             variable = _DEFAULT_AXES[0]
             token = _active_plot.set(self)
@@ -270,22 +308,21 @@ class Plot:
                 ),
                 data=dict(scatter=[dict(marker=dict(line=dict(color='#283442')))]),
             ),
-            paper_bgcolor='#000000', plot_bgcolor='#000000',
-            font=dict(color='#eeeeee'), showlegend=False,
+            showlegend=False,
             uirevision='mathstudio',
-            xaxis=dict(title='x', zeroline=True, zerolinecolor='#aaaaaa',
-                       gridcolor='#202020', constrain='domain'),
-            yaxis=dict(title='y', zeroline=True,
-                       zerolinecolor='#aaaaaa', gridcolor='#202020'),
+            xaxis=dict(title='x', zeroline=True, constrain='domain'),
+            yaxis=dict(title='y', zeroline=True),
             margin=dict(l=55, r=25, t=25, b=50),
         )
         if expression is None:
             self.layout['yaxis'].update(scaleanchor='x', scaleratio=1)
 
     def _set_layout(self, *, x=None, y=None, width=None, height=None, title=None,
-                    xlabel=None, ylabel=None, legend=None):
+                    xlabel=None, ylabel=None, legend=None, background=None):
         ranges = {axis: _interval(bounds, axis) for axis, bounds in (('x', x), ('y', y))
                   if bounds is not None}
+        if background is not None:
+            self._set_background(background)
         for axis, bounds in ranges.items():
             setattr(self, f'{axis}range', bounds)
             self.layout[f'{axis}axis']['range'] = [float(value) for value in bounds]
@@ -297,6 +334,16 @@ class Plot:
         ) if value is not None})
         if title is not None:
             self.layout['margin']['t'] = 60 if title else 25
+
+    def _set_background(self, color):
+        if not isinstance(color, str) or color not in _BACKGROUND_COLORS:
+            raise ValueError("Background must be 'black' or 'white'")
+        paper, foreground, zero, grid = _BACKGROUND_COLORS[color]
+        self._background = color
+        self.layout.update(paper_bgcolor=paper, plot_bgcolor=paper)
+        self.layout.setdefault('font', {})['color'] = foreground
+        for axis in ('xaxis', 'yaxis'):
+            self.layout[axis].update(zerolinecolor=zero, gridcolor=grid)
 
     def __enter__(self):
         self._tokens.append(_active_plot.set(self))
@@ -449,9 +496,10 @@ class Plot:
             self.sliders[name] = control
 
         children = [*self.sliders.values(), self.output]
+        light = self._background == 'white'
         # Colab can leave the entire VBox blank when it contains this CSS widget.
         if not self._in_colab:
-            stylesheet = widgets.HTML(value=_DARK_PANEL_CSS,
+            stylesheet = widgets.HTML(value=_LIGHT_PANEL_CSS if light else _DARK_PANEL_CSS,
                                       layout=widgets.Layout(display='none'))
             children.insert(0, stylesheet)
         panel = widgets.VBox(
@@ -459,7 +507,7 @@ class Plot:
             layout=widgets.Layout(margin='0', padding='0', border='0',
                                   width='100%', overflow='auto'),
         )
-        panel.add_class('mathstudio-dark')
+        panel.add_class('mathstudio-light' if light else 'mathstudio-dark')
         return panel
 
     def _redraw(self):
@@ -588,8 +636,11 @@ class Plot:
         """.replace('__CALLBACK__', callback)
         graph = self.figure.to_html(full_html=False, include_plotlyjs='cdn',
                                     post_script=script)
+        panel_style = 'overflow:auto'
+        if self._background == 'white':
+            panel_style += ';color-scheme:light;background:#ffffff;color:#222222'
         return HTML(
-            '<div class="mathstudio-colab" style="overflow:auto">'
+            f'<div class="mathstudio-colab" style="{panel_style}">'
             f'{"".join(controls)}<div role="status"></div>{graph}</div>'
         )
 
