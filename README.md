@@ -128,6 +128,10 @@ with Plot(x=(-0.5, 6.25), y=(-0.5, 6.25), xlabel='x', ylabel='ct'):
 - Plot commands in the same notebook cell share axes and sliders. The first
   command sets the shared layout. Use `with Plot(...)` for explicit groups, or
   `show=False` to get a standalone plot immediately without displaying it.
+- Use `Background('white')` in a plotting cell or inside a `with Plot(...)`
+  group to switch its background to white. Plots start with a black background,
+  and `Background('black')` switches the current plot back. Curve and point
+  colors stay as specified. You can also use `Plot(sin(x), background='white')`.
 - A named range such as `r=(0, length, 2)` sets the parameter, interval, and
   optional sample count. `ParametricPlot(width=500, height=400)` resizes the shared figure.
 - After importing MathStudio in a setup cell, start a drawing cell with
